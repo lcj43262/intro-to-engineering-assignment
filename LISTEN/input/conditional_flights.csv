@@ -1,0 +1,4 @@
+unique_id,price,arrival_seconds,arrival_label,origin,destination,stops
+A,650,64800,第1天 18:00,DEMO_ORIGIN,DEMO_DEST,0
+B,500,72000,第1天 20:00,DEMO_ORIGIN,DEMO_DEST,0
+

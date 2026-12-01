@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 from datetime import datetime, timezone
@@ -23,6 +24,25 @@ from utility_algorithm import UtilityExperiment
 # installed.
 
 REPO_ROOT = Path(__file__).resolve().parent
+
+
+class RecordedResponseClient:
+    """Replay test responses through the existing client/prompt interface."""
+
+    def __init__(self, path: str, iterations: int):
+        self.responses = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(self.responses, list) or len(self.responses) < iterations:
+            raise ValueError("Recorded response JSON must be a list with at least one entry per iteration")
+        if any(not isinstance(item, (dict, str)) for item in self.responses):
+            raise ValueError("Each recorded response must be a JSON object or response string")
+        self.call_count = 0
+
+    def generate_response(self, prompt: str, **kwargs) -> str:
+        if self.call_count >= len(self.responses):
+            raise ValueError("Recorded responses exhausted")
+        response = self.responses[self.call_count]
+        self.call_count += 1
+        return json.dumps(response) if isinstance(response, dict) else response
 
 
 def get_git_info() -> Dict[str, Any]:
@@ -145,6 +165,14 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--dry-run", action="store_true",
         help="Print the resolved config + would-be output path, then exit without running.",
+    )
+    ap.add_argument(
+        "--conditional", action="store_true",
+        help="LISTEN-U only: keep one unresolved weight as an interval; settings come from scenario YAML.",
+    )
+    ap.add_argument(
+        "--responses-file",
+        help="LISTEN-U only: replay a JSON list of model responses, without API calls (demo/tests).",
     )
     return ap.parse_args()
 
@@ -553,6 +581,8 @@ def build_output_filename(
 def _build_filename_settings(config: Dict[str, Any]) -> Dict[str, Any] | None:
     """Return prompt/order settings that must distinguish output filenames."""
     settings: Dict[str, Any] = {}
+    if config.get("conditional_enabled"):
+        settings["conditional"] = "1"
 
     comparison_variant = config.get("comparison_prompt_variant_override")
     if comparison_variant is not None:
@@ -576,7 +606,18 @@ def main():
     apply_overrides(config, args)
     resolve_mode(config, args.mode)
 
+    if (args.conditional or args.responses_file) and args.algo != "utility":
+        raise ValueError("--conditional and --responses-file currently support --algo utility only")
+    if args.conditional:
+        from conditional_selection import validate_settings
+        non_numeric = set(config.get("non_numeric_metrics") or [])
+        validate_settings(config.get("conditional_selection"),
+                          [c for c in config["metric_columns"] if c not in non_numeric])
+        config["conditional_enabled"] = True
+
     iterations = int(args.iterations or config.get("n_batches", 25))
+    if args.conditional and iterations < 1:
+        raise ValueError("Conditional selection requires at least one utility iteration")
     batch_size_default = config.get("tournament_batch_size", config.get("batch_size", 50))
     batch_size = int(args.batch_size) if args.batch_size is not None else int(batch_size_default)
 
@@ -592,8 +633,9 @@ def main():
             if args.output_root
             else Path(__file__).resolve().parent / "outputs" / tag
         )
-        api_model = config.get("api_model") or "api"
-        model_name = config.get("model_configs", {}).get(api_model, {}).get("model_name") or api_model
+        api_model = "recorded" if args.responses_file else (config.get("api_model") or "api")
+        model_name = (Path(args.responses_file).stem if args.responses_file else
+                      config.get("model_configs", {}).get(api_model, {}).get("model_name") or api_model)
         model_name_short = model_name.split("/")[-1]
         output_file = build_output_filename(
             scenario=tag,
@@ -627,10 +669,31 @@ def main():
     data_path = Path(__file__).resolve().parent / config["data_csv"]
     non_numeric = set(config.get("non_numeric_metrics") or config.get("non_numerical_metrics") or [])
     numeric_metric_columns = [c for c in config["metric_columns"] if c not in non_numeric]
-    df = pd.read_csv(data_path).dropna(subset=numeric_metric_columns)
+    df = pd.read_csv(data_path)
+    conditional_source_indices = None
+    if args.conditional:
+        from conditional_selection import filter_confirmed_constraints
+        # Unlike the legacy experiment path, do not silently drop invalid rows.
+        df[numeric_metric_columns] = df[numeric_metric_columns].apply(pd.to_numeric, errors="raise")
+        if not all(math.isfinite(value) for row in df[numeric_metric_columns].itertuples(index=False)
+                   for value in row):
+            raise ValueError("Conditional selection requires finite numeric data (no missing/NaN/infinity)")
+        df = filter_confirmed_constraints(
+            df, config["conditional_selection"].get("confirmed_constraints", []))
+        if df.empty:
+            raise ValueError("No candidate satisfies the confirmed constraints; no API call was made")
+        conditional_source_indices = [int(i) for i in df.index]
+        df = df.reset_index(drop=True)
+        # The paper's ground truth does not rank these new conditional results.
+        human_sol = []
+    else:
+        df = df.dropna(subset=numeric_metric_columns)
 
     # Baseline is LLM-free, so skip client construction (no API key needed).
-    client = None if args.algo == "baseline" else create_client(config["api_model"], config["model_configs"])
+    if args.responses_file:
+        client = RecordedResponseClient(args.responses_file, iterations)
+    else:
+        client = None if args.algo == "baseline" else create_client(config["api_model"], config["model_configs"])
 
     if args.algo == "baseline":
         algo = BaselineExperiment(
@@ -675,6 +738,7 @@ def main():
             "gtu_weights": weights,
             "human_sol": human_sol,
             "prompts": config.get("prompts", {}),
+            "conditional_selection": config["conditional_selection"] if args.conditional else None,
         })
     elif args.algo == "full_batch":
         prompt_template = _build_comparison_prompt_template(config)
@@ -697,6 +761,10 @@ def main():
         raise ValueError(f"Unknown algorithm: {args.algo}")
 
     results = algo.run()
+    if args.conditional:
+        results["conditional_recommendations"]["source_row_indices"] = conditional_source_indices
+        results["conditional_recommendations"]["confirmed_constraints"] = (
+            config["conditional_selection"].get("confirmed_constraints", []))
 
     winner_idx = results.get("final_winner_idx")
     if args.algo == "full_batch":
@@ -705,25 +773,28 @@ def main():
         effective_batch_size = batch_size
 
     git_info = get_git_info()
-    if git_info["git_dirty"]:
-        print(f"[WARNING] Git working tree is dirty ({len(git_info['git_dirty_files'])} files modified). "
-              "Results may not be reproducible from the committed code.")
 
     tag = config.get("tag") or Path(args.scenario).stem
     meta = {
         "scenario": tag,
         "algo": args.algo,
         "mode": config.get("mode"),
-        "api_model": config.get("api_model"),
-        "model_name": config.get("model_configs", {}).get(config.get("api_model"), {}).get("model_name"),
+        "api_model": "recorded" if args.responses_file else config.get("api_model"),
+        "model_name": (Path(args.responses_file).stem if args.responses_file else
+                       config.get("model_configs", {}).get(config.get("api_model"), {}).get("model_name")),
         "seed": config.get("seed"),
         "max_iters": iterations,
         "batch_size": effective_batch_size,
-        "gtu": algo.get_gtu(winner_idx) if winner_idx is not None else None,
-        "nar": algo.get_nar(),
+        "gtu": algo.get_gtu(winner_idx) if winner_idx is not None and not args.conditional else None,
+        "nar": None if args.conditional else algo.get_nar(),
         "config": config,
         "git": git_info,
     }
+    if args.responses_file:
+        meta["response_source"] = "recorded_fixture_not_live_api"
+        meta["external_api_calls"] = 0
+    if args.conditional:
+        meta["decision_type"] = "conditional"
 
     run_stamp = args.run_stamp or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     outdir_path = (
@@ -739,7 +810,7 @@ def main():
         scenario=tag,
         algo=args.algo,
         mode_name=config.get("mode") or "MODE",
-        api_model=config.get("api_model") or "api",
+        api_model=meta["api_model"] or "api",
         model_name_short=model_name_short,
         seed=config.get("seed"),
         run_stamp=run_stamp,
@@ -754,8 +825,12 @@ def main():
 
     print("\n" + "=" * 64)
     print(f"Scenario: {args.scenario} | Mode: {meta['mode']} | Algo: {args.algo}")
-    print(f"Winner idx: {winner_idx}")
-    print(f"NAR: {meta['nar']} | GTU: {meta['gtu']}")
+    if args.conditional:
+        from conditional_selection import print_conditional_summary
+        print_conditional_summary(results["conditional_recommendations"])
+    else:
+        print(f"Winner idx: {winner_idx}")
+        print(f"NAR: {meta['nar']} | GTU: {meta['gtu']}")
     print(f"Output: {output_file}")
     print("=" * 64 + "\n")
 

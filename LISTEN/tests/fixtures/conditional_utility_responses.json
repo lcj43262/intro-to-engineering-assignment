@@ -1,0 +1,7 @@
+[
+  {
+    "weights": {"price": -1, "arrival_seconds": -0.5},
+    "formula": "utility = -normalized_price - 0.5 * normalized_arrival_seconds",
+    "description": "Manually authored offline fixture, not a real model response or user preference."
+  }
+]

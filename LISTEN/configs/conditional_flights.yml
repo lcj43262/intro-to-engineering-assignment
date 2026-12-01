@@ -1,0 +1,40 @@
+# Course demo using the ORIGINAL run_algorithm / UtilityExperiment / prompts.
+tag: conditional_flights
+data_csv: input/conditional_flights.csv
+metric_columns: [unique_id, price, arrival_seconds, arrival_label]
+non_numeric_metrics: [unique_id, arrival_label]
+metric_signs: {price: -1, arrival_seconds: -1}
+default_mode: AMBIGUOUS
+section_order: [persona, attributes, priorities]
+n_batches: 1
+
+prompts:
+  persona_context: You help a traveler compare flights.
+  attribute_definitions: |
+    All candidates have the same route, departure date, stops and other relevant conditions.
+    price is CNY per passenger. arrival_seconds is destination local seconds from day 1 midnight,
+    including the day offset. Lower price and earlier arrival are preferred.
+    unique_id and arrival_label are display labels, not scoring metrics.
+prompt_vars:
+  utility_domain: flight selection
+  utility_priorities: the user's travel preferences
+modes:
+  AMBIGUOUS:
+    prompt: |
+      用户描述：尽量便宜，但不要太晚到。
+      Price versus earlier arrival is not fully specified. Your weights provide one
+      reference interpretation, not confirmed user willingness to pay.
+
+conditional_selection:
+  field: arrival_seconds
+  min_weight: null
+  max_weight: 0
+  price_field: price
+  currency: CNY
+  seconds_per_hour: 3600
+  scope_note: 价格与到达时间的取舍
+  confirmed_constraints:
+    - {field: origin, op: "==", value: DEMO_ORIGIN}
+    - {field: destination, op: "==", value: DEMO_DEST}
+    - {field: stops, op: "<=", value: 0}
+

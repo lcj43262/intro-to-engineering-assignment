@@ -140,6 +140,20 @@ class UtilityExperiment(Experiment):
 
         self.weights: List[Any] = []
 
+    def run(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        results = super().run(*args, **kwargs)
+        if self.algo_config.get("conditional_selection") is not None:
+            from conditional_selection import analyze_weight_intervals
+
+            # Keep the original winner as the model's point estimate, while
+            # returning all conditional recommendations for the final decision.
+            results["conditional_recommendations"] = analyze_weight_intervals(
+                self.solutions_df, self.weights[-1].to_dict(),
+                self.algo_config["conditional_selection"],
+            )
+            results["decision_type"] = "conditional"
+        return results
+
     def make_iteration(self, i: int, total: int, ctx: Dict[str, Any]) -> AlgorithmIteration:
         return UtilityIteration(
             self,
